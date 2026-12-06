@@ -392,6 +392,24 @@ eq "stridify Step 8d: commit names the goal" "$(git -C "$REPO" log -1 --format=%
 
 run "$S/Step_8.5-1.sh" BATCH_PATH "$BATCH_PATH"
 check "stridify Step 8.5a: renders the tree in a fresh shell" 0
+APPROVED_BATCH_SHA256="$(carry APPROVED_BATCH_SHA256)"
+eq "stridify Step 8.5a: carries APPROVED_BATCH_SHA256, the SHA-256 of the batch bytes" "$APPROVED_BATCH_SHA256" \
+  "$(shasum -a 256 "$REPO/$BATCH_PATH" | cut -d' ' -f1)"
+if printf '%s\n' "$OUT" | grep -qF "Batch SHA-256 (what approval covers): $APPROVED_BATCH_SHA256"; then
+  pass "stridify Step 8.5a: prints the hash in the preview"
+else
+  fail "stridify Step 8.5a: the preview does not print the hash"
+fi
+
+# Step 9 reaches the network, so it is checked statically: it must read the
+# hash from its Carried forward line, guard it, and pass it to ship.sh.
+if grep -q '^# Carried forward:.*APPROVED_BATCH_SHA256 (Step 8.5a)' "$S/Step_9-1.sh" \
+   && grep -qF ': "${APPROVED_BATCH_SHA256:?' "$S/Step_9-1.sh" \
+   && grep -qF 'ship.sh" --expect-sha256 "$APPROVED_BATCH_SHA256" "$BATCH_PATH"' "$S/Step_9-1.sh"; then
+  pass "Step 9 reads APPROVED_BATCH_SHA256 from its Carried forward line"
+else
+  fail "Step 9 reads APPROVED_BATCH_SHA256 from its Carried forward line" "$(cat "$S/Step_9-1.sh")"
+fi
 run "$S/Step_8.5-2.sh" BATCH_PATH "$BATCH_PATH"
 check "stridify Step 8.5c: decline exits 0" 0
 

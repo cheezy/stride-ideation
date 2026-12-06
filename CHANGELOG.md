@@ -22,6 +22,19 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Security — the approval gate is bound to the bytes it showed (W2450)
+
+`/stride-ideation:stridify` asked a human to approve a batch at Step 8.5, but the approval was not tied to any particular bytes: Step 9's `lib/ship.sh` read the file again, so a batch edited, replaced or checked out between the preview and the POST shipped under the old approval. The same gap was open on the `--batch` path.
+
+- **Step 8.5a hashes what it renders.** It reads the batch once as raw bytes, computes their SHA-256, renders the tree from the same bytes, prints the hash under the tree and carries it as `APPROVED_BATCH_SHA256`. The hash matches `shasum -a 256 <batch>`. With `--yes` the question is skipped but 8.5a still runs, so the hash is still printed and passed and what ships is what the log recorded.
+- **`lib/ship.sh` requires `--expect-sha256 <hex>`.** The batch form is now `ship.sh --expect-sha256 <hex> <batch.json>`. A missing value, or one that is not exactly 64 lowercase hex characters, exits 2 with the usage line before auth is read or anything is sent. Step 9 passes the carried hash.
+- **Snapshot, check, then ship.** `ship.sh` copies the batch once into a mode-600 temp snapshot, hashes the snapshot and compares it with the approved hash. On a mismatch it prints `<path> changed after you approved it (approved <short>, now <short>); nothing was sent` with a pointer to re-run `--batch`, and exits 1. An empty batch is refused too. Strip, validation and the POST read only the snapshot, so a file swapped after the check cannot ship. The snapshot is removed on success, failure and interrupt, like the other temp files.
+- **Callers outside `/stridify` must pass the hash.** `lib/run_smoke_test.sh --live` now passes the hash of the batch it just validated. Anyone calling `ship.sh <batch.json>` directly gets the usage error until they add `--expect-sha256`.
+
+This is separate from `source_spec_sha256`, which hashes the requirements doc for drift detection, not the batch for approval.
+
 ## [0.12.1] - 2026-10-01
 
 Two fixes found while porting 0.12.0's review fixes to the other ideation ports, both already fixed in `stride-opencode-ideation` 0.5.0. No behaviour change for documents whose seams are already top-level numbered, bulleted or `###` items.

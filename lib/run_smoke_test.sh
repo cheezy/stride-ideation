@@ -265,7 +265,10 @@ if [ "$MODE" = "live" ]; then
   # Ship through lib/ship.sh — the same single process /stridify Step 9 runs —
   # so the token stays off argv here too. Its stderr and stdout (verbatim
   # body on failure, identifier table on success) pass straight through.
-  if bash "${SCRIPT_DIR}/ship.sh" "$BATCH_PATH"; then
+  # The harness approves the batch it just validated, so it passes that
+  # file's own SHA-256 as the approved hash, as Step 8.5a would.
+  BATCH_SHA256="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$BATCH_PATH")"
+  if bash "${SCRIPT_DIR}/ship.sh" --expect-sha256 "$BATCH_SHA256" "$BATCH_PATH"; then
     ok "live: lib/ship.sh shipped the batch"
   else
     nope "live: lib/ship.sh exited non-zero (its stderr is above)" ""

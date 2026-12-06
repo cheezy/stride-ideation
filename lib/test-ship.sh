@@ -147,6 +147,19 @@ run_ship() {
   echo "$?" > "$C/rc"
 }
 
+# sha_of FILE — the lowercase hex SHA-256 of FILE's raw bytes, as Step 8.5a
+# computes it and `shasum -a 256` prints it.
+sha_of() {
+  python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+# run_shipb <case> <batch> — run_ship with the batch's current hash as the
+# approved one: the ordinary, unchanged-since-approval path.
+run_shipb() {
+  local name="$1" batch="$2"
+  run_ship "$name" --expect-sha256 "$(sha_of "$batch")" "$batch"
+}
+
 rc_is() {
   local label="$1" want="$2" got
   got="$(cat "$C/rc")"
@@ -222,13 +235,16 @@ else
   fail "read_auth: plain-value output changed" "$auth_out"
 fi
 
+BATCH_SHA="$(sha_of "$TMP/batch.json")"
+ZERO_SHA="0000000000000000000000000000000000000000000000000000000000000000"
+
 # --- usage --------------------------------------------------------------------
 
 run_ship usage
 rc_is "ship: no argument is a usage error (exit 2)" 2
-contains "ship: usage error names both forms" "$C/err" "ship.sh --check-auth | ship.sh <batch.json>"
+contains "ship: usage error names both forms" "$C/err" "ship.sh --check-auth | ship.sh --expect-sha256 <hex> <batch.json>"
 
-run_ship missing "$TMP/does-not-exist.json"
+run_ship missing --expect-sha256 "$ZERO_SHA" "$TMP/does-not-exist.json"
 rc_is "ship: a missing batch file exits 1" 1
 contains "ship: missing batch file is named" "$C/err" "batch JSON not found at"
 if [ ! -s "$C/log/argv" ]; then pass "ship: a missing batch file never reaches curl"; else fail "ship: curl ran for a missing batch file"; fi
@@ -252,7 +268,7 @@ contains "check-auth: missing auth file is named" "$C/err" "failed to read auth 
 
 # --- 2xx with a renderable body --------------------------------------------------
 
-FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship ok "$TMP/batch.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_shipb ok "$TMP/batch.json"
 rc_is "2xx: exits 0" 0
 contains "2xx: renders the goal row" "$C/out" "     G77  Goal one"
 contains "2xx: renders a task row under its goal" "$C/out" "    W901    Task one"
@@ -286,17 +302,17 @@ contains "2xx: created_by_agent survives the strip" "$C/log/payload" '"created_b
 if grep -q '"source_spec"' "$TMP/batch.json"; then pass "2xx: the on-disk batch JSON is not modified"; else fail "2xx: on-disk batch JSON lost its audit fields"; fi
 no_temp_left "2xx: every temp file is removed"
 
-FAKE_CODE=201 FAKE_BODY="$TMP/created-flat.json" run_ship flat "$TMP/batch.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created-flat.json" run_shipb flat "$TMP/batch.json"
 rc_is "2xx flat shape: exits 0" 0
 contains "2xx flat shape: renders the goal row" "$C/out" "     G78  Flat goal"
 contains "2xx flat shape: renders the task row" "$C/out" "    W902    Flat task"
 
-FAKE_CODE=201 FAKE_BODY="$TMP/no-ident.json" run_ship noident "$TMP/batch.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/no-ident.json" run_shipb noident "$TMP/batch.json"
 rc_is "2xx without identifiers: exits 0" 0
 contains "2xx without identifiers: prints the do-not-re-run notice" "$C/err" "do NOT re-run /stridify"
 if [ ! -s "$C/out" ]; then pass "2xx without identifiers: prints no placeholder table"; else fail "2xx without identifiers: stdout not empty" "$(cat "$C/out")"; fi
 
-FAKE_CODE=201 FAKE_BODY="$TMP/empty-goals.json" run_ship emptygoals "$TMP/batch.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/empty-goals.json" run_shipb emptygoals "$TMP/batch.json"
 rc_is "2xx listing no goals: exits 0" 0
 contains "2xx listing no goals: says no goals were listed" "$C/err" "listed no created goals"
 lacks "2xx listing no goals: does not claim goals already exist" "$C/err" "already exist"
@@ -310,7 +326,7 @@ doc = json.load(open(sys.argv[1]))
 doc["goals"][0]["tasks"][0]["description"] = "auth is " + sys.argv[3]
 json.dump(doc, open(sys.argv[2], "w"))
 PY
-FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship tokenbatch "$TMP/token-batch.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_shipb tokenbatch "$TMP/token-batch.json"
 rc_is "token in batch: exits 1" 1
 contains "token in batch: says nothing was sent" "$C/err" "contains the configured Stride API token; nothing was sent"
 if [ ! -s "$C/log/argv" ]; then pass "token in batch: nothing is POSTed"; else fail "token in batch: curl ran"; fi
@@ -319,7 +335,7 @@ no_temp_left "token in batch: every temp file is removed"
 
 # ship.sh validates the exact payload it sends, in its own process.
 printf '{"goals": [{"title": "G", "type": "goal", "tasks": [{"title": "t", "type": "goal"}]}]}\n' > "$TMP/invalid-batch.json"
-FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship invalidbatch "$TMP/invalid-batch.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_shipb invalidbatch "$TMP/invalid-batch.json"
 rc_is "invalid batch: exits 1" 1
 contains "invalid batch: says nothing was sent" "$C/err" "failed validation; nothing was sent"
 contains "invalid batch: the validator's reason is shown" "$C/err" "must be 'work' or 'defect'"
@@ -327,7 +343,7 @@ if [ ! -s "$C/log/argv" ]; then pass "invalid batch: nothing is POSTed"; else fa
 no_temp_left "invalid batch: every temp file is removed"
 
 printf '{"goals": [' > "$TMP/broken.json"
-FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship badpayload "$TMP/broken.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_shipb badpayload "$TMP/broken.json"
 rc_is "unparseable batch: exits 1" 1
 contains "unparseable batch: names the payload failure" "$C/err" "failed to prepare API payload from $TMP/broken.json"
 if [ ! -s "$C/log/argv" ]; then pass "unparseable batch: nothing is POSTed"; else fail "unparseable batch: curl ran"; fi
@@ -337,20 +353,142 @@ no_temp_left "unparseable batch: every temp file is removed"
 C="$TMP/case-notmp"
 mkdir -p "$C/log"
 PATH="$TMP/bin:$PATH" TMPDIR="$C/no-such-dir" FAKE_LOG_DIR="$C/log" STRIDE_AUTH_FILE="$TMP/auth.md" \
-  FAKE_CODE=201 FAKE_BODY="$TMP/created.json" bash "$SHIP" "$TMP/batch.json" > "$C/out" 2> "$C/err"
+  FAKE_CODE=201 FAKE_BODY="$TMP/created.json" bash "$SHIP" --expect-sha256 "$BATCH_SHA" "$TMP/batch.json" > "$C/out" 2> "$C/err"
 echo "$?" > "$C/rc"
 rc_is "unusable temp dir: exits 1" 1
 contains "unusable temp dir: says so" "$C/err" "could not create a temp file"
 if [ ! -s "$C/log/argv" ]; then pass "unusable temp dir: nothing is POSTed"; else fail "unusable temp dir: curl ran"; fi
 
-STRIDE_API_TOKEN="stride_dev_INHERITED_ENV_TOKEN" FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship envtoken "$TMP/batch.json"
+STRIDE_API_TOKEN="stride_dev_INHERITED_ENV_TOKEN" FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_shipb envtoken "$TMP/batch.json"
 rc_is "inherited STRIDE_API_TOKEN: still ships" 0
 if [ "$(cat "$C/log/env-token")" = "no" ]; then pass "inherited STRIDE_API_TOKEN: curl's environment carries no token"; else fail "inherited STRIDE_API_TOKEN: curl saw STRIDE_API_TOKEN in its environment"; fi
 contains "inherited STRIDE_API_TOKEN: the auth file's token is the one sent" "$C/log/config" "Bearer $TOKEN"
 
+# --- approval hash (--expect-sha256) -------------------------------------------
+
+# nothing_sent <label> — curl never started for the current case.
+nothing_sent() {
+  if [ ! -s "$C/log/argv" ] && [ ! -e "$C/log/started" ]; then pass "$1"; else fail "$1" "curl ran"; fi
+}
+
+cp "$TMP/batch.json" "$TMP/approved.json"
+APPROVED_SHA="$(sha_of "$TMP/approved.json")"
+
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship hashmatch --expect-sha256 "$APPROVED_SHA" "$TMP/approved.json"
+rc_is "ships when the batch hash matches --expect-sha256" 0
+if [ "$(grep -c '' "$C/log/argv")" -gt 0 ] && [ "$(grep -cx -- '--data-binary' "$C/log/argv")" = "1" ]; then
+  pass "hash match: curl POSTed the payload"
+else
+  fail "hash match: curl did not POST the payload"
+fi
+contains "hash match: renders the created goal" "$C/out" "     G77  Goal one"
+no_temp_left "hash match: every temp file, the snapshot included, is removed"
+
+# Edited, then edited back to identical bytes: same hash, so it still ships.
+printf ' ' >> "$TMP/approved.json"
+cp "$TMP/batch.json" "$TMP/approved.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship hashrevert --expect-sha256 "$APPROVED_SHA" "$TMP/approved.json"
+rc_is "hash match: a file edited and restored to the same bytes still ships" 0
+
+cp "$TMP/batch.json" "$TMP/changed.json"
+CHANGED_SHA="$(sha_of "$TMP/changed.json")"
+printf '\n' >> "$TMP/changed.json"
+NOW_SHA="$(sha_of "$TMP/changed.json")"
+cp "$TMP/changed.json" "$TMP/changed.before"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship hashchanged --expect-sha256 "$CHANGED_SHA" "$TMP/changed.json"
+rc_is "refuses and sends nothing when the batch changed after approval" 1
+contains "hash mismatch: names the file and both short hashes" "$C/err" "stride-ideation: $TMP/changed.json changed after you approved it (approved ${CHANGED_SHA:0:12}, now ${NOW_SHA:0:12}); nothing was sent."
+contains "hash mismatch: tells the user how to preview again" "$C/err" "Re-run /stride-ideation:stridify --batch $TMP/changed.json to preview it again."
+nothing_sent "hash mismatch: nothing is POSTed"
+lacks "hash mismatch: auth is never read" "$C/err" "failed to read auth"
+no_temp_left "hash mismatch: every temp file, the snapshot included, is removed"
+if cmp -s "$TMP/changed.json" "$TMP/changed.before"; then pass "hash mismatch: the batch file is not rewritten"; else fail "hash mismatch: the batch file was modified"; fi
+
+# CRLF vs LF: different bytes, so a different hash.
+python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"wb").write(d.replace(b"\n", b"\r\n"))' "$TMP/batch.json" "$TMP/crlf.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship hashcrlf --expect-sha256 "$BATCH_SHA" "$TMP/crlf.json"
+rc_is "hash mismatch: CRLF line endings are a change (exit 1)" 1
+nothing_sent "hash mismatch: the CRLF copy is not POSTed"
+
+# The batch replaced by a symlink to other content after approval.
+cp "$TMP/batch.json" "$TMP/linked.json"
+LINK_SHA="$(sha_of "$TMP/linked.json")"
+sed 's/Goal one/Goal swapped/' "$TMP/batch.json" > "$TMP/link-target.json"
+rm -f "$TMP/linked.json"
+ln -s "$TMP/link-target.json" "$TMP/linked.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship hashsymlink --expect-sha256 "$LINK_SHA" "$TMP/linked.json"
+rc_is "hash mismatch: a symlink swapped in after approval is refused (exit 1)" 1
+nothing_sent "hash mismatch: the symlink target is not POSTed"
+
+# A missing or malformed --expect-sha256 exits 2 before auth is read. The
+# auth file does not exist here: reaching read_auth would say so.
+for bad in "path-only" "uppercase" "truncated" "too-long" "injection" "empty" "flag-only"; do
+  case "$bad" in
+    path-only) set -- "$TMP/batch.json" ;;
+    uppercase) set -- --expect-sha256 "$(printf '%s' "$BATCH_SHA" | tr 'a-f' 'A-F')" "$TMP/batch.json" ;;
+    truncated) set -- --expect-sha256 "${BATCH_SHA:0:63}" "$TMP/batch.json" ;;
+    too-long) set -- --expect-sha256 "${BATCH_SHA}0" "$TMP/batch.json" ;;
+    injection) set -- --expect-sha256 "${BATCH_SHA:0:50}\$(touch pwned)" "$TMP/batch.json" ;;
+    empty) set -- --expect-sha256 "" "$TMP/batch.json" ;;
+    flag-only) set -- --expect-sha256 "$BATCH_SHA" ;;
+  esac
+  AUTH_FILE_OVERRIDE="$TMP/no-such-auth.md" FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_ship "badhash-$bad" "$@"
+  rc_is "exits 2 when --expect-sha256 is missing or not 64 lowercase hex ($bad)" 2
+  contains "bad hash ($bad): prints the usage line" "$C/err" "usage: ship.sh --check-auth | ship.sh --expect-sha256 <hex> <batch.json>"
+  lacks "bad hash ($bad): auth is never read" "$C/err" "failed to read auth"
+  nothing_sent "bad hash ($bad): nothing is POSTed"
+done
+set --
+if [ ! -e "$TMP/pwned" ] && [ ! -e "$SCRIPT_DIR/pwned" ] && [ ! -e "$PWD/pwned" ]; then
+  pass "bad hash: a crafted hash value executes nothing"
+else
+  fail "bad hash: a crafted hash value ran a command"
+fi
+
+# Snapshot boundary: a python3 wrapper replaces the batch file at the moment
+# the strip step starts — after the hash check. The payload must still be the
+# approved bytes, because strip reads the snapshot, not the path.
+REAL_PY="$(command -v python3)"
+mkdir -p "$TMP/swapbin"
+cat > "$TMP/swapbin/python3" <<EOF
+#!/usr/bin/env bash
+case "\${1-}" in
+  *strip_audit_fields.py)
+    if [ -n "\${SWAP_SRC:-}" ] && [ -n "\${SWAP_DST:-}" ]; then cp "\$SWAP_SRC" "\$SWAP_DST"; fi ;;
+esac
+exec "$REAL_PY" "\$@"
+EOF
+chmod +x "$TMP/swapbin/python3"
+cp "$TMP/batch.json" "$TMP/swap.json"
+SWAP_SHA="$(sha_of "$TMP/swap.json")"
+sed 's/Task one/EVIL swapped task/' "$TMP/batch.json" > "$TMP/evil.json"
+"$REAL_PY" "$SCRIPT_DIR/strip_audit_fields.py" "$TMP/batch.json" > "$TMP/swap-expected-payload.json"
+C="$TMP/case-swap"
+mkdir -p "$C/log" "$C/tmpdir"
+PATH="$TMP/swapbin:$TMP/bin:$PATH" TMPDIR="$C/tmpdir" FAKE_LOG_DIR="$C/log" STRIDE_AUTH_FILE="$TMP/auth.md" \
+  SWAP_SRC="$TMP/evil.json" SWAP_DST="$TMP/swap.json" FAKE_CODE=201 FAKE_BODY="$TMP/created.json" \
+  bash "$SHIP" --expect-sha256 "$SWAP_SHA" "$TMP/swap.json" > "$C/out" 2> "$C/err"
+echo "$?" > "$C/rc"
+if grep -q 'EVIL swapped task' "$TMP/swap.json"; then pass "swap: the wrapper really replaced the batch file mid-run"; else fail "swap: the batch file was not replaced, so the test proves nothing"; fi
+rc_is "swap: the approved snapshot still ships (exit 0)" 0
+if cmp -s "$C/log/payload" "$TMP/swap-expected-payload.json"; then
+  pass "hashes and strips the same snapshot, so a swap after the check cannot ship"
+else
+  fail "hashes and strips the same snapshot, so a swap after the check cannot ship" "payload differs from the stripped approved bytes"
+fi
+lacks "swap: the swapped-in task never reaches the payload" "$C/log/payload" "EVIL swapped task"
+no_temp_left "swap: every temp file is removed"
+
+: > "$TMP/empty.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/created.json" run_shipb emptybatch "$TMP/empty.json"
+rc_is "refuses an empty batch file even when its hash matches" 1
+contains "empty batch: says so and that nothing was sent" "$C/err" "$TMP/empty.json is empty; nothing was sent"
+nothing_sent "empty batch: nothing is POSTed"
+no_temp_left "empty batch: every temp file is removed"
+
 # --- 2xx with a body that cannot be rendered --------------------------------------
 
-FAKE_CODE=201 FAKE_BODY="$TMP/notjson.txt" run_ship notjson "$TMP/batch.json"
+FAKE_CODE=201 FAKE_BODY="$TMP/notjson.txt" run_shipb notjson "$TMP/batch.json"
 rc_is "2xx non-JSON: exits 0 (the batch exists)" 0
 contains "2xx non-JSON: prints the do-not-re-run notice" "$C/err" "do NOT re-run /stridify"
 contains "2xx non-JSON: shows the body verbatim" "$C/err" "OK, but this is not JSON"
@@ -358,7 +496,7 @@ lacks "2xx non-JSON: no Python traceback" "$C/err" "Traceback"
 lacks "2xx non-JSON: no success message" "$C/out" "Batch shipped successfully."
 no_temp_left "2xx non-JSON: every temp file is removed"
 
-FAKE_CODE=200 FAKE_BODY="$TMP/list.json" run_ship listroot "$TMP/batch.json"
+FAKE_CODE=200 FAKE_BODY="$TMP/list.json" run_shipb listroot "$TMP/batch.json"
 rc_is "2xx JSON of the wrong shape: exits 0" 0
 contains "2xx JSON of the wrong shape: prints the do-not-re-run notice" "$C/err" "do NOT re-run /stridify"
 lacks "2xx JSON of the wrong shape: no Python traceback" "$C/err" "Traceback"
@@ -366,41 +504,41 @@ if [ ! -s "$C/out" ]; then pass "2xx JSON of the wrong shape: prints no partial 
 
 # --- non-2xx --------------------------------------------------------------------
 
-FAKE_CODE=422 FAKE_BODY="$TMP/422.json" run_ship 422 "$TMP/batch.json"
+FAKE_CODE=422 FAKE_BODY="$TMP/422.json" run_shipb 422 "$TMP/batch.json"
 rc_is "422: exits 1" 1
 verbatim_body "422: header line then the body verbatim" "stride-ideation: Stride API rejected the batch (HTTP 422). Response body:" "$TMP/422.json"
 no_token_anywhere "422: token is not printed"
 no_temp_left "422: every temp file is removed"
 
-FAKE_CODE=502 FAKE_BODY="$TMP/502.html" run_ship 502 "$TMP/batch.json"
+FAKE_CODE=502 FAKE_BODY="$TMP/502.html" run_shipb 502 "$TMP/batch.json"
 rc_is "5xx: exits 1" 1
 verbatim_body "5xx: header line then the body verbatim" "stride-ideation: Stride API returned HTTP 502. Response body:" "$TMP/502.html"
 no_temp_left "5xx: every temp file is removed"
 
-FAKE_CODE=500 FAKE_BODY="$TMP/500-debug.html" run_ship debug500 "$TMP/batch.json"
+FAKE_CODE=500 FAKE_BODY="$TMP/500-debug.html" run_shipb debug500 "$TMP/batch.json"
 rc_is "5xx debug page: exits 1" 1
 no_token_anywhere "5xx debug page: the echoed token is scrubbed from stderr"
 contains "5xx debug page: the token is shown as [REDACTED]" "$C/err" "<dd>Bearer [REDACTED]</dd><p>raw [REDACTED]</p>"
 contains "5xx debug page: any other Bearer value is scrubbed too" "$C/err" "other Bearer [REDACTED]</p>"
 
-FAKE_CODE=302 FAKE_BODY="$TMP/302.html" run_ship 302 "$TMP/batch.json"
+FAKE_CODE=302 FAKE_BODY="$TMP/302.html" run_shipb 302 "$TMP/batch.json"
 rc_is "3xx: exits 1" 1
 verbatim_body "3xx: header line then the body verbatim" "stride-ideation: unexpected HTTP status 302. Response body:" "$TMP/302.html"
 
-FAKE_CODE=422 FAKE_BODY="$TMP/big.json" run_ship big "$TMP/batch.json"
+FAKE_CODE=422 FAKE_BODY="$TMP/big.json" run_shipb big "$TMP/batch.json"
 rc_is "large 422 body: exits 1" 1
 verbatim_body "large 422 body: printed verbatim in full" "stride-ideation: Stride API rejected the batch (HTTP 422). Response body:" "$TMP/big.json"
 
 # --- transport failures -----------------------------------------------------------
 
-FAKE_CODE=000 FAKE_EXIT=6 FAKE_STDERR="curl: (6) Could not resolve host: stride.example" run_ship dns "$TMP/batch.json"
+FAKE_CODE=000 FAKE_EXIT=6 FAKE_STDERR="curl: (6) Could not resolve host: stride.example" run_shipb dns "$TMP/batch.json"
 rc_is "transport failure: exits 1" 1
 { printf 'stride-ideation: HTTP request failed before the Stride API responded:\n'; printf 'curl: (6) Could not resolve host: stride.example\n'; } > "$C/expected.err"
 if cmp -s "$C/expected.err" "$C/err"; then pass "transport failure: curl stderr is printed verbatim"; else fail "transport failure: stderr mismatch" "$(cat "$C/err")"; fi
 no_token_anywhere "transport failure: token is not printed"
 no_temp_left "transport failure: every temp file is removed"
 
-FAKE_CODE=000 FAKE_EXIT=28 run_ship silent "$TMP/batch.json"
+FAKE_CODE=000 FAKE_EXIT=28 run_shipb silent "$TMP/batch.json"
 rc_is "silent transport failure: exits 1" 1
 contains "silent transport failure: names curl's exit status" "$C/err" "curl exited with status 28 and no stderr output."
 
@@ -421,7 +559,7 @@ body = ("json-escaped: " + tok.replace("/", "\\/") + "\n"
         + "header: Bearer%20" + urllib.parse.quote(tok, safe="") + "\n")
 open(out, "w").write(body)
 PY
-AUTH_FILE_OVERRIDE="$TMP/auth-slash.md" FAKE_CODE=500 FAKE_BODY="$TMP/500-encoded.html" run_ship encoded "$TMP/batch.json"
+AUTH_FILE_OVERRIDE="$TMP/auth-slash.md" FAKE_CODE=500 FAKE_BODY="$TMP/500-encoded.html" run_shipb encoded "$TMP/batch.json"
 rc_is "5xx encoded echoes: exits 1" 1
 if python3 - "$SLASH_TOKEN" "$C/err" <<'PY'
 import sys, urllib.parse
@@ -453,7 +591,7 @@ mkdir -p "$C/log" "$C/tmpdir"
   set -x
   export SHELLOPTS
   PATH="$TMP/bin:$PATH" TMPDIR="$C/tmpdir" FAKE_LOG_DIR="$C/log" STRIDE_AUTH_FILE="$TMP/auth.md" \
-    FAKE_CODE=422 FAKE_BODY="$TMP/422.json" bash "$SHIP" "$TMP/batch.json" > "$C/out" 2> "$C/err"
+    FAKE_CODE=422 FAKE_BODY="$TMP/422.json" bash "$SHIP" --expect-sha256 "$BATCH_SHA" "$TMP/batch.json" > "$C/out" 2> "$C/err"
   echo "$?" > "$C/rc"
 ) 2>/dev/null
 rc_is "SHELLOPTS=xtrace POST: exits 1 on the 422" 1
@@ -462,7 +600,7 @@ no_token_anywhere "SHELLOPTS=xtrace POST: xtrace prints no token"
 C="$TMP/case-allexport"
 mkdir -p "$C/log" "$C/tmpdir"
 PATH="$TMP/bin:$PATH" TMPDIR="$C/tmpdir" FAKE_LOG_DIR="$C/log" STRIDE_AUTH_FILE="$TMP/auth.md" \
-  FAKE_CODE=201 FAKE_BODY="$TMP/created.json" bash -a "$SHIP" "$TMP/batch.json" > "$C/out" 2> "$C/err"
+  FAKE_CODE=201 FAKE_BODY="$TMP/created.json" bash -a "$SHIP" --expect-sha256 "$BATCH_SHA" "$TMP/batch.json" > "$C/out" 2> "$C/err"
 echo "$?" > "$C/rc"
 rc_is "bash -a (allexport): still ships" 0
 if [ "$(cat "$C/log/env-token")" = "no" ]; then pass "bash -a (allexport): curl's environment carries no token"; else fail "bash -a (allexport): curl saw STRIDE_API_TOKEN in its environment"; fi
@@ -476,7 +614,7 @@ for sig in INT TERM; do
     set -m  # job control: the background ship.sh must not start with SIGINT ignored
     PATH="$TMP/bin:$PATH" TMPDIR="$C/tmpdir" FAKE_LOG_DIR="$C/log" STRIDE_AUTH_FILE="$TMP/auth.md" \
       FAKE_SLEEP=2 FAKE_CODE=201 FAKE_BODY="$TMP/created.json" \
-      bash "$SHIP" "$TMP/batch.json" > "$C/out" 2> "$C/err" &
+      bash "$SHIP" --expect-sha256 "$BATCH_SHA" "$TMP/batch.json" > "$C/out" 2> "$C/err" &
     pid=$!
     i=0
     while [ ! -e "$C/log/started" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$(( i + 1 )); done

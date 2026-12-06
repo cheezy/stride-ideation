@@ -66,15 +66,20 @@ parse_yes_flag() {
 # --- reference preview render ----------------------------------------------
 #
 # Mirrors stridify.md Step 8.5a. Reads ONLY the on-disk batch JSON (no auth
-# material) and prints the goal/task tree + cross-goal claim order.
+# material), once, as raw bytes; prints the goal/task tree + cross-goal claim
+# order rendered from those bytes, then their SHA-256 and the
+# "carry: APPROVED_BATCH_SHA256=<hex>" line Step 9 consumes.
 
 render_preview() {
   python3 - "$1" <<'PY'
+import hashlib
 import json
 import sys
 
-with open(sys.argv[1], "r", encoding="utf-8") as fp:
-    data = json.load(fp)
+with open(sys.argv[1], "rb") as fp:
+    raw = fp.read()
+sha = hashlib.sha256(raw).hexdigest()
+data = json.loads(raw.decode("utf-8"))
 
 goals = data.get("goals", [])
 notes = data.get("decomposition_notes", "")
@@ -94,6 +99,8 @@ if notes:
     print("Cross-goal claim order:")
     print(f"  {notes}")
     print()
+print(f"Batch SHA-256 (what approval covers): {sha}")
+print("carry: APPROVED_BATCH_SHA256=" + sha)
 PY
 }
 
@@ -102,7 +109,9 @@ PY
 # The real Step 9 POST is never called in this test. post_stub stands in for
 # "control reached the POST"; it writes a sentinel file the assertions check.
 
-post_stub() { echo "POST_ATTEMPTED" > "$TMP/post_was_attempted"; }
+# The stub records the approved hash it was handed, as Step 9 hands it to
+# lib/ship.sh --expect-sha256.
+post_stub() { printf 'POST_ATTEMPTED %s\n' "${1:-}" > "$TMP/post_was_attempted"; }
 post_was_attempted() { [ -f "$TMP/post_was_attempted" ]; }
 reset_post_sentinel() { rm -f "$TMP/post_was_attempted"; }
 
@@ -115,15 +124,18 @@ reset_post_sentinel() { rm -f "$TMP/post_was_attempted"; }
 # message and returns 10 WITHOUT touching the on-disk JSON or calling POST.
 
 render_and_gate() {
-  local batch="$1" auto="$2" answer="$3"
-  render_preview "$batch"
+  local batch="$1" auto="$2" answer="$3" preview approved
+  # 8.5a runs on every path, --yes included: render, hash, carry.
+  preview="$(render_preview "$batch")"
+  printf '%s\n' "$preview"
+  approved="$(printf '%s\n' "$preview" | sed -n 's/^carry: APPROVED_BATCH_SHA256=//p')"
   if [ "$auto" = "1" ]; then
-    post_stub        # 8.5b bypass: straight to Step 9
+    post_stub "$approved"   # 8.5b bypass: straight to Step 9, hash still passed
     return 0
   fi
   case "$answer" in
     approve)
-      post_stub      # 8.5c approval: proceed to Step 9
+      post_stub "$approved" # 8.5c approval: proceed to Step 9
       return 0
       ;;
     *)
@@ -393,6 +405,7 @@ PY
 extract_step "Step 1b" 1 "$TMP/step1b.sh"
 extract_step "Step 9" 1 "$TMP/step9.sh"
 extract_step "Step 8.5" 2 "$TMP/step85c.sh"
+extract_step "Step 8.5" 1 "$TMP/step85a.sh"
 
 # Fake curl: records that it ran and answers 201 with a created batch.
 mkdir -p "$TMP/bin"
@@ -411,10 +424,15 @@ EOF
 chmod +x "$TMP/bin/curl"
 printf -- '- **API URL:** `https://stride.example`\n- **API Token:** `stride_dev_PREVIEW_TEST_TOKEN`\n' > "$TMP/auth.md"
 
-# run_frag <fragment> <batch path> — fresh bash, BATCH_PATH as a literal.
+# run_frag <fragment> <batch path> [approved sha] — fresh bash, BATCH_PATH
+# (and APPROVED_BATCH_SHA256 when given) as literals.
 run_frag() {
   rm -f "$TMP/curl.ran"
-  { printf "BATCH_PATH='%s'\n" "$2"; cat "$1"; } > "$TMP/frag.sh"
+  {
+    printf "BATCH_PATH='%s'\n" "$2"
+    if [ -n "${3:-}" ]; then printf "APPROVED_BATCH_SHA256='%s'\n" "$3"; fi
+    cat "$1"
+  } > "$TMP/frag.sh"
   PATH="$TMP/bin:$PATH" STRIDE_AUTH_FILE="$TMP/auth.md" bash "$TMP/frag.sh" > "$TMP/frag.out" 2> "$TMP/frag.err"
   FRC=$?
   cat "$TMP/frag.out" "$TMP/frag.err" >> "$TMP/all-batch-output.txt"
@@ -429,7 +447,9 @@ if [ "$FRC" -eq 0 ] && grep -q 'creates every goal and task a second time' "$TMP
 else
   fail "case 11: Step 1b on a valid batch" "rc=$FRC err=$(cat "$TMP/frag.err")"
 fi
-run_frag "$TMP/step9.sh" "$TMP/ship-me.json"
+run_frag "$TMP/step85a.sh" "$TMP/ship-me.json"
+SHIP_ME_SHA="$(sed -n 's/^carry: APPROVED_BATCH_SHA256=//p' "$TMP/frag.out")"
+run_frag "$TMP/step9.sh" "$TMP/ship-me.json" "$SHIP_ME_SHA"
 if [ "$FRC" -eq 0 ] && [ -e "$TMP/curl.ran" ] && grep -q 'G42' "$TMP/frag.out" && grep -q 'W420' "$TMP/frag.out"; then
   pass "case 12: Step 9 ships the --batch file through lib/ship.sh and renders the identifiers"
 else
@@ -480,6 +500,52 @@ if [ "$FRC" -eq 1 ] && grep -q "starts with '-'" "$TMP/frag.err" && [ ! -e "$TMP
   pass "case 14d: a batch path starting with '-' is refused before anything runs"
 else
   fail "case 14d: dash path" "rc=$FRC err=$(cat "$TMP/frag.err")"
+fi
+
+# === cases 15-17: the approval is bound to the batch's SHA-256 (W2450) =====
+
+WANT_SHA="$(shasum -a 256 "$BATCH" | cut -d' ' -f1)"
+render_preview "$BATCH" > "$TMP/preview_hash.txt" 2>&1
+if grep -qxF "Batch SHA-256 (what approval covers): $WANT_SHA" "$TMP/preview_hash.txt" \
+   && grep -qxF "carry: APPROVED_BATCH_SHA256=$WANT_SHA" "$TMP/preview_hash.txt"; then
+  pass "case 15: the preview prints the batch's SHA-256 and carries it forward (reference)"
+else
+  fail "case 15: reference preview hash" "$(cat "$TMP/preview_hash.txt")"
+fi
+run_frag "$TMP/step85a.sh" "$BATCH"
+if [ "$FRC" -eq 0 ] && grep -qxF "Batch SHA-256 (what approval covers): $WANT_SHA" "$TMP/frag.out" \
+   && grep -qxF "carry: APPROVED_BATCH_SHA256=$WANT_SHA" "$TMP/frag.out" \
+   && diff <(sed '/^carry: /d' "$TMP/frag.out") <(sed '/^carry: /d' "$TMP/preview_hash.txt") > /dev/null; then
+  pass "case 15: the preview prints the batch's SHA-256 and carries it forward (real Step 8.5a, same output as the reference)"
+else
+  fail "case 15: real Step 8.5a hash" "rc=$FRC out=$(cat "$TMP/frag.out")"
+fi
+
+reset_post_sentinel
+render_and_gate "$BATCH" 1 "" > "$TMP/run_yes_hash.log" 2>&1
+if grep -qxF "Batch SHA-256 (what approval covers): $WANT_SHA" "$TMP/run_yes_hash.log" \
+   && [ "$(cat "$TMP/post_was_attempted" 2>/dev/null)" = "POST_ATTEMPTED $WANT_SHA" ]; then
+  pass "case 16: --yes still records the hash and passes it to Step 9"
+else
+  fail "case 16: --yes hash" "sentinel=$(cat "$TMP/post_was_attempted" 2>/dev/null)"
+fi
+
+# The file edited between the preview and Step 9: the real Step 9 refuses it.
+cp "$REAL_BATCH" "$TMP/edited.json"
+run_frag "$TMP/step85a.sh" "$TMP/edited.json"
+EDITED_SHA="$(sed -n 's/^carry: APPROVED_BATCH_SHA256=//p' "$TMP/frag.out")"
+printf '\n' >> "$TMP/edited.json"
+run_frag "$TMP/step9.sh" "$TMP/edited.json" "$EDITED_SHA"
+if [ "$FRC" -eq 1 ] && grep -qF "changed after you approved it" "$TMP/frag.err" && [ ! -e "$TMP/curl.ran" ]; then
+  pass "case 17: Step 9 refuses a batch edited after the preview, and sends nothing"
+else
+  fail "case 17: edited batch" "rc=$FRC err=$(cat "$TMP/frag.err")"
+fi
+run_frag "$TMP/step9.sh" "$TMP/edited.json"
+if [ "$FRC" -eq 1 ] && grep -qF "APPROVED_BATCH_SHA256 was not carried forward" "$TMP/frag.err" && [ ! -e "$TMP/curl.ran" ]; then
+  pass "case 17b: Step 9 without a carried hash stops before ship.sh"
+else
+  fail "case 17b: missing carried hash" "rc=$FRC err=$(cat "$TMP/frag.err")"
 fi
 
 # === summary ==============================================================

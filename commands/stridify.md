@@ -56,9 +56,9 @@ The user invoked you with `$ARGUMENTS`. Parse in this fixed order — `--batch` 
    echo "stride-ideation: --batch ships $BATCH_PATH as-is. If this batch was already shipped, shipping it again creates every goal and task a second time — check the Stride workspace's Backlog column first." >&2
    ```
 
-   A validation failure stops here, before anything is sent — and `lib/ship.sh` validates the exact payload it sends once more in Step 9, so a file edited after this check still cannot ship unvalidated. A batch without the local audit fields (`source_spec`, `source_spec_sha256`, `decomposition_notes`) is fine — they are stripped before the POST anyway.
-3. **Preview and gate** — run Step 8.5 with the same `BATCH_PATH`, honoring `--yes` exactly as there. On decline, stop as Step 8.5c describes.
-4. **Ship** — on approval (or with `--yes`), run Step 9 with the same `BATCH_PATH`. It ships through `lib/ship.sh`, the only POST path this command has.
+   A validation failure stops here, before anything is sent — and in Step 9 `lib/ship.sh` refuses a file whose bytes no longer match the hash Step 8.5a previewed, then validates the exact payload it sends once more, so a file edited after this check cannot ship at all. A batch without the local audit fields (`source_spec`, `source_spec_sha256`, `decomposition_notes`) is fine — they are stripped before the POST anyway.
+3. **Preview and gate** — run Step 8.5 with the same `BATCH_PATH`, honoring `--yes` exactly as there. Step 8.5a hashes the bytes it previews and carries `APPROVED_BATCH_SHA256` forward — with `--yes` too. On decline, stop as Step 8.5c describes.
+4. **Ship** — on approval (or with `--yes`), run Step 9 with the same `BATCH_PATH` and the `APPROVED_BATCH_SHA256` Step 8.5a carried. It ships through `lib/ship.sh`, the only POST path this command has, which refuses the file if it changed after the preview.
 
 Then stop — Step 10's rendering is part of Step 9's output.
 
@@ -583,19 +583,23 @@ When `--goal` was set, the commit message gains the goal slug so the audit trail
 
 ### Step 8.5: Preview the decomposed tree and gate on human approval
 
-The batch JSON is on disk and committed, but nothing has been sent to Stride yet. Before the Step 9 POST, show the human the goal/task tree that is about to be created and require explicit approval — unless `AUTO_APPROVE` was set in Step 1, in which case this entire step is skipped and control falls straight through to Step 9. This is the single point where a human can catch a bad decomposition before it lands in the workspace.
+The batch JSON is on disk and committed, but nothing has been sent to Stride yet. Before the Step 9 POST, show the human the goal/task tree that is about to be created and require explicit approval — unless `AUTO_APPROVE` was set in Step 1, in which case only the 8.5c question is skipped: 8.5a still renders the tree, hashes it and carries the hash, and control then falls through to Step 9. `--yes` skips the question, not the binding. This is the single point where a human can catch a bad decomposition before it lands in the workspace.
 
-**(8.5a) Render the tree from the on-disk batch JSON.** Read `$BATCH_PATH` (never `.stride_auth.md`) and print each goal title, its task count, its task titles, and the cross-goal claim order from `decomposition_notes`. The render reads only the on-disk JSON, which contains no auth material — do NOT enrich it from the auth file or any other secret, and never print the token.
+**(8.5a) Render the tree from the on-disk batch JSON, and hash what was rendered.** Read `$BATCH_PATH` (never `.stride_auth.md`) once, as raw bytes. Compute the SHA-256 of exactly those bytes — unstripped, so `shasum -a 256 <path>` gives the same value — then render from the same bytes: each goal title, its task count, its task titles, and the cross-goal claim order from `decomposition_notes`. Print the hash under the tree and carry it forward as `APPROVED_BATCH_SHA256`. The approval in 8.5c covers exactly these bytes: Step 9 passes the hash to `lib/ship.sh`, which refuses to send a file that no longer matches it. This is not the `source_spec_sha256` stamped in Step 6, which hashes the requirements doc for drift detection. The render reads only the on-disk JSON, which contains no auth material — do NOT enrich it from the auth file or any other secret, and never print the token. The hash is not a secret.
 
 ```bash
 # Carried forward: BATCH_PATH (Step 8d)
 : "${BATCH_PATH:?stride-ideation: BATCH_PATH was not carried forward from Step 8d}"
 python3 - "$BATCH_PATH" <<'PY'
+import hashlib
 import json
 import sys
 
-with open(sys.argv[1], "r", encoding="utf-8") as fp:
-    data = json.load(fp)
+# Read the bytes once: the hash and the render come from the same snapshot.
+with open(sys.argv[1], "rb") as fp:
+    raw = fp.read()
+sha = hashlib.sha256(raw).hexdigest()
+data = json.loads(raw.decode("utf-8"))
 
 # Pre-POST batch shape (on disk): {"decomposition_notes": "...",
 #   "goals": [{"title": "...", "tasks": [{"title": "..."}, ...]}, ...]}
@@ -618,12 +622,14 @@ if notes:
     print("Cross-goal claim order:")
     print(f"  {notes}")
     print()
+print(f"Batch SHA-256 (what approval covers): {sha}")
+print("carry: APPROVED_BATCH_SHA256=" + sha)
 PY
 ```
 
-**(8.5b) Bypass when `--yes` / `--auto-approve` was set.** If `AUTO_APPROVE` is `1`, the human opted out of the gate explicitly: skip the prompt entirely and proceed to Step 9. Do NOT prompt, do NOT block — scripted and non-interactive callers depend on this path staying byte-for-byte identical to the historical fire-and-forget flow. (The tree render in 8.5a is still printed so the log carries a record of what was shipped, but no interaction is required.)
+**(8.5b) Bypass when `--yes` / `--auto-approve` was set.** If `AUTO_APPROVE` is `1`, the human opted out of the gate explicitly: skip the prompt entirely and proceed to Step 9. Do NOT prompt, do NOT block — scripted and non-interactive callers depend on this path staying byte-for-byte identical to the historical fire-and-forget flow. (8.5a still runs in full — the tree and its SHA-256 are printed so the log carries a record of what was shipped, and `APPROVED_BATCH_SHA256` is still carried to Step 9, so what ships is exactly what the log recorded — but no interaction is required.)
 
-**(8.5c) Otherwise, require explicit approval.** When `AUTO_APPROVE` is unset, use the `AskUserQuestion` tool to ask the human whether to create these goals and tasks in Stride — a two-option question (approve / decline). Proceed to Step 9 **only** on an explicit approval.
+**(8.5c) Otherwise, require explicit approval.** When `AUTO_APPROVE` is unset, use the `AskUserQuestion` tool to ask the human whether to create these goals and tasks in Stride — a two-option question (approve / decline). Proceed to Step 9 **only** on an explicit approval. The approval covers the bytes whose SHA-256 8.5a printed, and nothing else.
 
 On **decline**, stop cleanly:
 
@@ -637,26 +643,27 @@ exit 0
 
 The decline path is a deliberate user choice, not a failure — exit `0`. **Do NOT delete or rewrite the on-disk batch JSON on decline**: it is the recovery artifact, and `/stride-ideation:stridify --batch <path>` ships it unchanged later (re-running `/stridify` on the requirements doc would decompose again and produce a different batch). The token is never printed in the preview or the gate output, and no POST is attempted before approval.
 
-### Step 9: Ship the batch — strip, POST, branch on HTTP status, render
+### Step 9: Ship the batch — check the approved hash, strip, POST, branch on HTTP status, render
 
 One invocation does all of it, in one process:
 
 ```bash
-# Carried forward: BATCH_PATH (Step 8d)
+# Carried forward: BATCH_PATH (Step 8d), APPROVED_BATCH_SHA256 (Step 8.5a)
 : "${BATCH_PATH:?stride-ideation: BATCH_PATH was not carried forward from Step 8d}"
+: "${APPROVED_BATCH_SHA256:?stride-ideation: APPROVED_BATCH_SHA256 was not carried forward from Step 8.5a}"
 [ -n "${CLAUDE_PLUGIN_ROOT}" ] || { echo "stride-ideation: CLAUDE_PLUGIN_ROOT is not set — run this from the installed stride-ideation plugin" >&2; exit 1; }
-bash "${CLAUDE_PLUGIN_ROOT}/lib/ship.sh" "$BATCH_PATH"
+bash "${CLAUDE_PLUGIN_ROOT}/lib/ship.sh" --expect-sha256 "$APPROVED_BATCH_SHA256" "$BATCH_PATH"
 ```
 
-Run it once and relay its output. **Exit 0 means the batch exists in Stride — never re-run it or hand-curl the batch after an exit 0**, even when the success table is missing (see the 9c table). Exit 1 means nothing was created by this call, or Stride rejected it; the user fixes the cause and re-invokes. Exit 2 is a usage error (nothing was sent). Exit 129, 130 or 143 means the script was interrupted (`HUP`, `INT`, `TERM`) — if that happened while the POST was in flight the batch **may already exist**, so do not re-run: tell the user to check the Stride workspace's Backlog column first. The script's stdout and stderr never contain the token — it turns off a caller's `xtrace` and `allexport`, and scrubs the token and any `Bearer <value>` from every body or curl message it prints — so relaying its output verbatim is safe.
+Run it once and relay its output. **Exit 0 means the batch exists in Stride — never re-run it or hand-curl the batch after an exit 0**, even when the success table is missing (see the 9c table). Exit 1 means nothing was created by this call, or Stride rejected it; the user fixes the cause and re-invokes. That includes `changed after you approved it`: the file no longer matches the hash 8.5a printed, so do not retry the ship and do not rewrite the batch — the user re-runs `/stride-ideation:stridify --batch <path>` to preview the file as it is now. Exit 2 is a usage error, including a missing or malformed `--expect-sha256` (nothing was read or sent). Exit 129, 130 or 143 means the script was interrupted (`HUP`, `INT`, `TERM`) — if that happened while the POST was in flight the batch **may already exist**, so do not re-run: tell the user to check the Stride workspace's Backlog column first. The script's stdout and stderr never contain the token — it turns off a caller's `xtrace` and `allexport`, and scrubs the token and any `Bearer <value>` from every body or curl message it prints — so relaying its output verbatim is safe.
 
 What the script does, in order (documented here so the behavior is reviewable without reading the script):
 
-**(9a) Strip local-audit fields.** This runs before auth is read, so no child process the script starts before the POST ever sees the token. The batch JSON on disk contains three local-audit fields (`source_spec`, `source_spec_sha256`, `decomposition_notes`) that the Stride API does not accept. `lib/strip_audit_fields.py` removes them into a mode-600 temp file under the system temp dir; the on-disk batch JSON is unchanged, so the audit fields stay available for tools that read it later. On failure: `stride-ideation: failed to prepare API payload from <path>`, exit 1, nothing POSTed.
+**(9a) Check the approved hash, then strip local-audit fields.** This runs before auth is read, so no child process the script starts before the POST ever sees the token. First `--expect-sha256` must be exactly 64 lowercase hex characters, or the script exits 2 with its usage line. Then it copies the batch once into a private mode-600 snapshot under the system temp dir, hashes the snapshot, and compares that with `APPROVED_BATCH_SHA256`. On a mismatch it prints `stride-ideation: <path> changed after you approved it (approved <short>, now <short>); nothing was sent. Re-run /stride-ideation:stridify --batch <path> to preview it again.` and exits 1. A file that matches but is empty is refused too (`<path> is empty; nothing was sent`, exit 1). From here on the script reads only the snapshot — strip, validation and the POST never open `<path>` again — so an edit, replacement or symlink swap after the check cannot ship under the approval. The batch JSON contains three local-audit fields (`source_spec`, `source_spec_sha256`, `decomposition_notes`) that the Stride API does not accept. `lib/strip_audit_fields.py` removes them from the snapshot into a mode-600 temp file; the on-disk batch JSON is unchanged, so the audit fields stay available for tools that read it later. On failure: `stride-ideation: failed to prepare API payload from <path>`, exit 1, nothing POSTed.
 
 The per-goal `created_by_agent` stamped in Step 8b is deliberately **not** in the strip set — it is a create-payload field the API accepts and persists for attribution, not a local audit field. It must survive this step and reach the wire; adding it to `lib/strip_audit_fields.py`'s strip list would silently un-attribute every shipped batch.
 
-**(9b) POST to the Stride batch endpoint.** Auth is read afresh through `lib/read_auth.py` (same file and same failure messages as Step 3). The `Authorization` header is piped to curl as a config on its stdin (`curl -K -`, written by the shell's `printf` builtin), so the token is never on argv and never on disk; the payload goes with `--data-binary @<file>`, never `-d "<json>"` — so neither the token nor the batch appears in `ps`, and a large batch cannot hit the argument-length limit. curl runs with `-q` first (no `~/.curlrc`, which could turn on verbose output and echo the header), with `-g` (a `{}` or `[]` in the configured URL is never expanded into several requests — a repeated POST would double-create the batch), and never with `-v`. Every temp file — payload, response body, curl stderr — is created mode 600 under the system temp dir and removed on success, on failure, and on interrupt (`INT`, `TERM`, `HUP`); if a temp file cannot be created the script stops before any request is sent.
+**(9b) POST to the Stride batch endpoint.** Auth is read afresh through `lib/read_auth.py` (same file and same failure messages as Step 3). The `Authorization` header is piped to curl as a config on its stdin (`curl -K -`, written by the shell's `printf` builtin), so the token is never on argv and never on disk; the payload goes with `--data-binary @<file>`, never `-d "<json>"` — so neither the token nor the batch appears in `ps`, and a large batch cannot hit the argument-length limit. curl runs with `-q` first (no `~/.curlrc`, which could turn on verbose output and echo the header), with `-g` (a `{}` or `[]` in the configured URL is never expanded into several requests — a repeated POST would double-create the batch), and never with `-v`. Every temp file — snapshot, payload, response body, curl stderr — is created mode 600 under the system temp dir and removed on success, on failure, and on interrupt (`INT`, `TERM`, `HUP`); if a temp file cannot be created the script stops before any request is sent.
 
 If `curl` failed at the transport layer (non-zero exit, or an empty / `000` status), the script prints `stride-ideation: HTTP request failed before the Stride API responded:` followed by curl's **verbatim** stderr (token-scrubbed, as in 9c) — never a generic "something went wrong" wrapper; the actual cause (DNS resolution failure, connection refused, TLS handshake error, timeout) is the load-bearing diagnostic. If curl wrote nothing to stderr, it names curl's exit status instead. Exit 1.
 

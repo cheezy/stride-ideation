@@ -3,7 +3,9 @@
 #
 # Usage:
 #   bash lib/ship.sh --check-auth      # Step 3 preflight: read auth, POST nothing
-#   bash lib/ship.sh <batch.json>      # Steps 9-10: strip, POST, branch, render
+#   bash lib/ship.sh --expect-sha256 <hex> <batch.json>
+#                                      # Steps 9-10: snapshot, hash check,
+#                                      # strip, POST, branch, render
 #
 # Auth file: $STRIDE_AUTH_FILE if set, else ${CLAUDE_PROJECT_DIR:-$PWD}/.stride_auth.md
 #
@@ -23,6 +25,13 @@
 #   - every temp file (payload, response, curl stderr) is created mode 600
 #     under the system temp dir and removed on success, failure and interrupt.
 #
+# The approval gate (/stridify Step 8.5a) hashes the batch bytes the human
+# saw and passes that SHA-256 here as --expect-sha256. Before anything else
+# reads the batch, it is copied once into a mode-600 snapshot; the snapshot is
+# hashed and compared with the approved hash, and on a mismatch nothing is
+# sent. Strip, validation and the POST then read the snapshot only, so a file
+# edited, replaced or swapped after the check cannot ship under the approval.
+#
 # The payload is validated with lib/validate_batch.py in this process before
 # anything is sent.
 #
@@ -30,8 +39,10 @@
 #   0  shipped (2xx) — including a 2xx whose body could not be rendered, which
 #      prints a do-not-re-run notice: the batch exists, re-running would
 #      create it twice
-#   1  auth unreadable, payload unpreparable, transport failure, or non-2xx
-#   2  usage error
+#   1  batch changed after approval (hash mismatch) or empty, auth
+#      unreadable, payload unpreparable, transport failure, or non-2xx
+#   2  usage error, including a missing or malformed --expect-sha256 (checked
+#      before auth is read or anything is sent)
 #   129/130/143  interrupted (HUP/INT/TERM); if the POST was in flight the
 #      batch may exist
 #
@@ -52,13 +63,14 @@ unset STRIDE_API_TOKEN STRIDE_API_URL
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+SNAPSHOT_FILE=""
 PAYLOAD_FILE=""
 RESPONSE_FILE=""
 CURL_ERR_FILE=""
 
 cleanup() {
   local f
-  for f in "$PAYLOAD_FILE" "$RESPONSE_FILE" "$CURL_ERR_FILE"; do
+  for f in "$SNAPSHOT_FILE" "$PAYLOAD_FILE" "$RESPONSE_FILE" "$CURL_ERR_FILE"; do
     [ -n "$f" ] && rm -f -- "$f"
   done
 }
@@ -68,7 +80,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 usage() {
-  echo "stride-ideation: usage: ship.sh --check-auth | ship.sh <batch.json>" >&2
+  echo "stride-ideation: usage: ship.sh --check-auth | ship.sh --expect-sha256 <hex> <batch.json>" >&2
   exit 2
 }
 
@@ -130,36 +142,82 @@ sys.stderr.buffer.write(body)
 ' "$1"
 }
 
-[ "$#" -eq 1 ] || usage
+case "${1-}" in
+  --check-auth)
+    [ "$#" -eq 1 ] || usage
+    read_auth
+    unset STRIDE_API_TOKEN
+    echo "stride-ideation: auth file OK — read from $AUTH_FILE (API URL $STRIDE_API_URL). The token is checked by the server only when the batch is POSTed."
+    exit 0
+    ;;
+  --expect-sha256)
+    [ "$#" -eq 3 ] || usage
+    ;;
+  *)
+    usage
+    ;;
+esac
 
-if [ "$1" = "--check-auth" ]; then
-  read_auth
-  unset STRIDE_API_TOKEN
-  echo "stride-ideation: auth file OK — read from $AUTH_FILE (API URL $STRIDE_API_URL). The token is checked by the server only when the batch is POSTed."
-  exit 0
+EXPECTED_SHA256="$2"
+BATCH_PATH="$3"
+
+# The approved hash is data: accept exactly 64 lowercase hex characters and
+# nothing else, before auth is read. The character list is spelled out so no
+# locale's collation can widen a range.
+case "$EXPECTED_SHA256" in
+  *[!0123456789abcdef]*)
+    echo "stride-ideation: --expect-sha256 must be exactly 64 lowercase hex characters (the SHA-256 /stridify Step 8.5a printed); nothing was sent" >&2
+    usage
+    ;;
+esac
+if [ "${#EXPECTED_SHA256}" -ne 64 ]; then
+  echo "stride-ideation: --expect-sha256 must be exactly 64 lowercase hex characters (the SHA-256 /stridify Step 8.5a printed); nothing was sent" >&2
+  usage
 fi
 
-case "$1" in
+case "$BATCH_PATH" in
   -*) usage ;;
 esac
 
-BATCH_PATH="$1"
 if [ ! -f "$BATCH_PATH" ]; then
   echo "stride-ideation: batch JSON not found at $BATCH_PATH" >&2
   exit 1
 fi
 
-# (9a) Strip the local-audit fields into a mode-600 temp file. This runs
-# before auth is read, so this child never has the token anywhere. The
-# on-disk batch JSON is not modified.
+# (9a) Snapshot, then check. Copy the batch once into a mode-600 temp file and
+# hash that copy; nothing after this point reads $BATCH_PATH, so an edit,
+# replacement or symlink swap after the check cannot reach the POST.
+new_temp SNAPSHOT_FILE
+cat -- "$BATCH_PATH" > "$SNAPSHOT_FILE" || {
+  echo "stride-ideation: could not read $BATCH_PATH; nothing was sent" >&2
+  exit 1
+}
+ACTUAL_SHA256="$(python3 -c 'import hashlib, sys
+with open(sys.argv[1], "rb") as fp:
+    print(hashlib.sha256(fp.read()).hexdigest())' "$SNAPSHOT_FILE")" && [ -n "$ACTUAL_SHA256" ] || {
+  echo "stride-ideation: could not hash $BATCH_PATH; nothing was sent" >&2
+  exit 1
+}
+if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+  echo "stride-ideation: $BATCH_PATH changed after you approved it (approved ${EXPECTED_SHA256:0:12}, now ${ACTUAL_SHA256:0:12}); nothing was sent. Re-run /stride-ideation:stridify --batch $BATCH_PATH to preview it again." >&2
+  exit 1
+fi
+if [ ! -s "$SNAPSHOT_FILE" ]; then
+  echo "stride-ideation: $BATCH_PATH is empty; nothing was sent" >&2
+  exit 1
+fi
+
+# Strip the local-audit fields from the hashed snapshot into a mode-600 temp
+# file. This runs before auth is read, so this child never has the token
+# anywhere. The on-disk batch JSON is not modified.
 new_temp PAYLOAD_FILE
-python3 "$SCRIPT_DIR/strip_audit_fields.py" "$BATCH_PATH" > "$PAYLOAD_FILE" || {
+python3 "$SCRIPT_DIR/strip_audit_fields.py" "$SNAPSHOT_FILE" > "$PAYLOAD_FILE" || {
   echo "stride-ideation: failed to prepare API payload from $BATCH_PATH" >&2
   exit 1
 }
-# Validate the exact bytes about to be sent, in this process: the file on
-# disk may have changed since /stridify validated and previewed it (e.g.
-# --batch, where those are separate steps). Advisory warnings were already
+# Validate the exact bytes about to be sent, in this process: the hash check
+# proves they are the bytes the human approved, not that they still pass the
+# current schema. Advisory warnings were already
 # shown at that step, so only the fatal diagnostic is surfaced here.
 python3 "$SCRIPT_DIR/validate_batch.py" "$PAYLOAD_FILE" > /dev/null || {
   echo "stride-ideation: $BATCH_PATH failed validation; nothing was sent" >&2
