@@ -22,7 +22,7 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
-## [Unreleased]
+## [0.13.0] - 2026-12-06
 
 ### Security — the approval gate is bound to the bytes it showed (W2450)
 
